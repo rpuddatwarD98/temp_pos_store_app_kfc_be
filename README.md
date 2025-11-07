@@ -1,0 +1,1 @@
+# temp_pos_store_app_kfc_be
