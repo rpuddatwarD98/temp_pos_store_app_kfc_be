@@ -40,7 +40,7 @@ from access_management.local_authentication import (
     get_user_cart_status,
 )
 from sqlalchemy.sql import sqltypes
-from typing import Union, Optional
+from typing import Union, Optional, List
 from sqlalchemy import DateTime, literal
 from fastapi import status
 from sqlalchemy.sql.sqltypes import Numeric
@@ -48,7 +48,7 @@ from sqlalchemy import select, func, cast
 from sqlalchemy.orm import aliased
 from sqlalchemy import select, func, literal
 from dispatcher.models import DispatcherChannelMapping, MfrOrderLogs, OrderServStagHeader, OrderServStagLine
-from typing import Any, Union, Optional
+from typing import Any, Union, Optional, List
 from pos_central.template_helpers import mask_except_last4
 from pos_central.sod_eod import q2
 from pos_central.template_routers import build_bill_data
@@ -3637,6 +3637,9 @@ async def get_checkwise_tender_summary(
 async def daily_sales_report(
     start_date: str = Query(...),
     end_date: str = Query(...),
+    reason: Optional[List[str]] = Query(None),
+    sub_region: Optional[List[str]] = Query(None),
+    store_codes: Optional[List[str]] = Query(None, alias="store_code"),
     # cashier_id: str | None = Query(None),
     db: AsyncSession = Depends(get_app_db)
 ):
@@ -3645,6 +3648,41 @@ async def daily_sales_report(
         end_date_obj = datetime.strptime(end_date, "%Y-%m-%d")
         start_date_only = start_date_obj.date()
         end_date_only = end_date_obj.date()
+
+        reasons_filter = [r for r in (reason or []) if r]
+        sub_regions_filter = [sr for sr in (sub_region or []) if sr]
+        store_codes_filter = [sc for sc in (store_codes or []) if sc]
+
+        store_codes_subquery = None
+        if sub_regions_filter:
+            store_codes_subquery = (
+                select(StoreAttributes.store_code)
+                .where(StoreAttributes.sub_region.in_(sub_regions_filter))
+                .distinct()
+            )
+
+        reason_subquery = None
+        if reasons_filter:
+            reason_subquery = (
+                select(TransactionReasonLog.unique_number)
+                .where(TransactionReasonLog.reason_text.in_(reasons_filter))
+                .distinct()
+            )
+
+        def apply_store_filters(stmt, store_column):
+            conditions = []
+            if store_codes_filter:
+                conditions.append(store_column.in_(store_codes_filter))
+            if store_codes_subquery is not None:
+                conditions.append(store_column.in_(store_codes_subquery))
+            if conditions:
+                stmt = stmt.where(*conditions)
+            return stmt
+
+        def apply_reason_filter(stmt, unique_column):
+            if reason_subquery is not None:
+                stmt = stmt.where(unique_column.in_(reason_subquery))
+            return stmt
 
         # ---------- SALES SUMMARY 
         # ---------- PAYMENT SUMMARY (use TransactionPaymentEntry.payment instead of TransactionHeader.payment) ----------
@@ -3659,8 +3697,10 @@ async def daily_sales_report(
                 func.upper(TransactionHeader.status) == "SALES",
                 func.upper(TransactionPaymentEntry.status) == "SALES"  # optional, keep parity with tender filters
             )
-            .group_by(TransactionHeader.store_code)
-        ).subquery()
+        )
+        payment_summary_stmt = apply_store_filters(payment_summary_stmt, TransactionHeader.store_code)
+        payment_summary_stmt = apply_reason_filter(payment_summary_stmt, TransactionHeader.transaction_number)
+        payment_summary_stmt = payment_summary_stmt.group_by(TransactionHeader.store_code).subquery()
 
         # ---------- SALES SUMMARY (th_summary join cw_summary) ----------
         th_summary_stmt = (
@@ -3681,8 +3721,10 @@ async def daily_sales_report(
                 TransactionHeader.billing_end_date.between(start_date_only, end_date_only),
                 func.upper(TransactionHeader.status) == "SALES"
             )
-            .group_by(TransactionHeader.store_code)
-        ).subquery()
+        )
+        th_summary_stmt = apply_store_filters(th_summary_stmt, TransactionHeader.store_code)
+        th_summary_stmt = apply_reason_filter(th_summary_stmt, TransactionHeader.transaction_number)
+        th_summary_stmt = th_summary_stmt.group_by(TransactionHeader.store_code).subquery()
 
         cw_summary_stmt = (
             select(
@@ -3694,8 +3736,10 @@ async def daily_sales_report(
                 func.coalesce(func.sum(CheckWiseTenderWise.rounding), 0).label("TenderRounding"),
             )
             .where(CheckWiseTenderWise.billing_end_date.between(start_date_only, end_date_only))
-            .group_by(CheckWiseTenderWise.store_code)
-        ).subquery()
+        )
+        cw_summary_stmt = apply_store_filters(cw_summary_stmt, CheckWiseTenderWise.store_code)
+        cw_summary_stmt = apply_reason_filter(cw_summary_stmt, CheckWiseTenderWise.unique_number)
+        cw_summary_stmt = cw_summary_stmt.group_by(CheckWiseTenderWise.store_code).subquery()
 
         # ---------- FINAL JOIN (replace Total here) ----------
         sales_summary_stmt = select(
@@ -3720,21 +3764,27 @@ async def daily_sales_report(
         sales_summary = [dict(r._mapping) for r in res.fetchall()] or []
 
         # ---------- TOTAL SALES & TXN ----------
-        total_sales_value = await db.scalar(
+        total_sales_query = (
             select(func.coalesce(func.sum(TransactionHeader.total_net_amount), 0)).where(
                 TransactionHeader.billing_end_date.between(start_date_only, end_date_only),
                 func.upper(TransactionHeader.status) == "SALES"
             )
         )
+        total_sales_query = apply_store_filters(total_sales_query, TransactionHeader.store_code)
+        total_sales_query = apply_reason_filter(total_sales_query, TransactionHeader.transaction_number)
+        total_sales_value = await db.scalar(total_sales_query)
         total_sales_value = round(float(total_sales_value or 0), 2)
 
-        total_txn = await db.scalar(
+        total_txn_query = (
             select(func.count(TransactionHeader.transaction_number)).where(
                 TransactionHeader.billing_end_date.between(start_date_only, end_date_only),
                 func.upper(TransactionHeader.status) == "SALES",
                 TransactionHeader.channel.in_(["DINE-IN", "TAKEAWAY", "DRIVE-THRU"])
             )
         )
+        total_txn_query = apply_store_filters(total_txn_query, TransactionHeader.store_code)
+        total_txn_query = apply_reason_filter(total_txn_query, TransactionHeader.transaction_number)
+        total_txn = await db.scalar(total_txn_query)
         total_txn_count = int(total_txn or 0)
         print("total_txn_count", total_txn_count)
 
@@ -3749,9 +3799,10 @@ async def daily_sales_report(
                 TransactionHeader.billing_end_date.between(start_date_only, end_date_only),
                 func.upper(TransactionHeader.status) == "SALES"
             )
-            .group_by(TransactionHeader.channel)
-            .order_by(TransactionHeader.channel)
         )
+        channel_stmt = apply_store_filters(channel_stmt, TransactionHeader.store_code)
+        channel_stmt = apply_reason_filter(channel_stmt, TransactionHeader.transaction_number)
+        channel_stmt = channel_stmt.group_by(TransactionHeader.channel).order_by(TransactionHeader.channel)
         res = await db.execute(channel_stmt)
         channel_rows = [r._mapping for r in res.fetchall()] or []
 
@@ -3817,12 +3868,10 @@ async def daily_sales_report(
         tender_stmt = (
             select(
                 TransactionPaymentEntry.tender_code,
-                # TransactionPaymentEntry.tender_name,
                 tender_display_name,  # <-- use computed tender name
                 func.coalesce(func.sum(TransactionPaymentEntry.payment), 0).label("SystemSales")
             )
             .join(TransactionHeader, TransactionHeader.transaction_number == TransactionPaymentEntry.unique_number)
-            # .join(TenderMaster, TenderMaster.tender_id == TransactionPaymentEntry.tender_code)  # <-- new join
             .select_from(
                 TransactionPaymentEntry.__table__.outerjoin(
                     TenderMaster,
@@ -3837,20 +3886,20 @@ async def daily_sales_report(
                 func.upper(TransactionHeader.status) == "SALES",
                 func.upper(TransactionPaymentEntry.status) == "SALES"
             )
-            .group_by(
-                TransactionPaymentEntry.tender_code,
-                TenderMaster.tender_name,
-                TenderMaster.tender_sub_grouping,
-
-            )  # <-- group by computed name
-            .order_by(TransactionPaymentEntry.tender_code)
         )
+        tender_stmt = apply_store_filters(tender_stmt, TransactionHeader.store_code)
+        tender_stmt = apply_reason_filter(tender_stmt, TransactionHeader.transaction_number)
+        tender_stmt = tender_stmt.group_by(
+            TransactionPaymentEntry.tender_code,
+            TenderMaster.tender_name,
+            TenderMaster.tender_sub_grouping,
+        ).order_by(TransactionPaymentEntry.tender_code)
 
         res = await db.execute(tender_stmt)
         tender_wise = [dict(r._mapping) for r in res.fetchall()] or []
 
         # ---------- CRM COUNT ----------
-        crm_count = await db.scalar(
+        crm_query = (
             select(func.count(TransactionHeader.transaction_number)).where(
                 TransactionHeader.billing_end_date.between(start_date_only, end_date_only),
                 func.upper(TransactionHeader.status) == "SALES",
@@ -3859,6 +3908,9 @@ async def daily_sales_report(
                 TransactionHeader.channel.in_(["DINE-IN", "TAKEAWAY", "DRIVE-THRU"])
             )
         )
+        crm_query = apply_store_filters(crm_query, TransactionHeader.store_code)
+        crm_query = apply_reason_filter(crm_query, TransactionHeader.transaction_number)
+        crm_count = await db.scalar(crm_query)
         crm_count = int(crm_count or 0)
         crm_perc = round((crm_count / total_txn_count) * 100, 4) if total_txn_count > 0 else 0.0
         crm_data = [{"Count": crm_count, "TotalTxn": total_txn_count, "CRM%": crm_perc}]
@@ -3867,23 +3919,25 @@ async def daily_sales_report(
         adjustments = []
 
         # VOID Transaction
-        res = await db.execute(
+        void_query = (
             select(
                 literal("4").label("AdjustmentNumber"),
                 literal("Void Transaction").label("AdjustmentType"),
                 func.count(TransactionHeader.transaction_number).label("CountofAdjustment"),
-                # TransactionHeader.gross_amount to total_net_amount 03-10 because of user feedback
                 func.coalesce(func.sum(TransactionHeader.total_net_amount), 0).label("Amount")
             ).where(
                 TransactionHeader.billing_end_date.between(start_date_only, end_date_only),
                 TransactionHeader.status == "voided"
             )
         )
+        void_query = apply_store_filters(void_query, TransactionHeader.store_code)
+        void_query = apply_reason_filter(void_query, TransactionHeader.transaction_number)
+        res = await db.execute(void_query)
         void_row = res.fetchone()
         adjustments.append(dict(void_row._mapping) if void_row is not None else {"AdjustmentNumber": "4", "AdjustmentType": "Void Transaction", "CountofAdjustment": 0, "Amount": 0})
 
         # REFUND
-        res = await db.execute(
+        refund_query = (
             select(
                 literal("5").label("AdjustmentNumber"),
                 literal("Refund").label("AdjustmentType"),
@@ -3894,11 +3948,14 @@ async def daily_sales_report(
                 TransactionHeader.is_refund == True
             )
         )
+        refund_query = apply_store_filters(refund_query, TransactionHeader.store_code)
+        refund_query = apply_reason_filter(refund_query, TransactionHeader.transaction_number)
+        res = await db.execute(refund_query)
         refund_row = res.fetchone()
         adjustments.append(dict(refund_row._mapping) if refund_row is not None else {"AdjustmentNumber": "4", "AdjustmentType": "Refund", "CountofAdjustment": 0, "Amount": 0})
 
         # ERROR CORRECT
-        res = await db.execute(
+        error_correct_query = (
             select( 
                 literal("1").label("AdjustmentNumber"),
                 literal("Error Correct").label("AdjustmentType"),
@@ -3918,11 +3975,14 @@ async def daily_sales_report(
                 )
             )
         )
+        error_correct_query = apply_store_filters(error_correct_query, TransactionHeader.store_code)
+        error_correct_query = apply_reason_filter(error_correct_query, TransactionSalesEntry.unique_number)
+        res = await db.execute(error_correct_query)
         error_correct_row = res.fetchone()
         adjustments.append(dict(error_correct_row._mapping) if error_correct_row is not None else {"AdjustmentNumber": "1", "AdjustmentType": "ErrorCorrect", "CountofAdjustment": 0, "Amount": 0})
 
         # VOIDS (Voids via Manager Action Log)
-        res = await db.execute(
+        manager_void_query = (
             select(
                 literal("2").label("AdjustmentNumber"),
                 literal("Manager Void Line").label("AdjustmentType"),
@@ -3943,6 +4003,9 @@ async def daily_sales_report(
                 TransactionHeader.status != "voided"
             )
         )
+        manager_void_query = apply_store_filters(manager_void_query, TransactionHeader.store_code)
+        manager_void_query = apply_reason_filter(manager_void_query, TransactionHeader.transaction_number)
+        res = await db.execute(manager_void_query)
         void_lines_row = res.fetchone()
         adjustments.append(dict(void_lines_row._mapping) if void_lines_row is not None else {"AdjustmentNumber": "2", "AdjustmentType": "Voids", "CountofAdjustment": 0, "Amount": 0})
 
@@ -3976,8 +4039,10 @@ async def daily_sales_report(
                 func.upper(TransactionHeader.status) == "SALES",
                 DispatcherChannelMapping.channel_id != "9"
             )
-            .group_by(DispatcherChannelMapping.channel_id)
         )
+        delivery_stmt = apply_store_filters(delivery_stmt, TransactionHeader.store_code)
+        delivery_stmt = apply_reason_filter(delivery_stmt, TransactionHeader.transaction_number)
+        delivery_stmt = delivery_stmt.group_by(DispatcherChannelMapping.channel_id)
         res = await db.execute(delivery_stmt)
         delivery_sales = [dict(r._mapping) for r in res.fetchall()] or []
 
@@ -4002,10 +4067,7 @@ async def daily_sales_report(
         scrap_stmt = (
             select(
                 literal("ScrapSales").label("MiscType"),
-                # TransactionSalesEntry.item_code.label("ItemCode"),
-                # TransactionSalesEntry.item_description.label("ItemDescription"),
                 func.count(TransactionSalesEntry.unique_number).label("CountOfTxn"),
-                # func.coalesce(func.sum(TransactionSalesEntry.net_amount), 0).label("Amount")
                 func.coalesce(func.sum(TransactionSalesEntry.gross_amount), 0).label("Amount")
             )
             .join(ItemMaster, TransactionSalesEntry.item_code == ItemMaster.item_no)
@@ -4014,8 +4076,9 @@ async def daily_sales_report(
                 TransactionSalesEntry.billing_end_date.between(start_date_only, end_date_only),
                 TransactionSalesEntry.status != "voided"
             )
-            # .group_by(TransactionSalesEntry.item_code, TransactionSalesEntry.item_description)
         )
+        scrap_stmt = apply_store_filters(scrap_stmt, TransactionSalesEntry.store_code)
+        scrap_stmt = apply_reason_filter(scrap_stmt, TransactionSalesEntry.unique_number)
         res = await db.execute(scrap_stmt)
         scrap_rows = [dict(r._mapping) for r in res.fetchall()] or []
 
@@ -4044,6 +4107,8 @@ async def daily_sales_report(
             # .group_by(TransactionSalesEntry.deal_no)  # <- group by
         )
 
+        emp_meal_stmt = apply_store_filters(emp_meal_stmt, TransactionSalesEntry.store_code)
+        emp_meal_stmt = apply_reason_filter(emp_meal_stmt, TransactionSalesEntry.unique_number)
         res = await db.execute(emp_meal_stmt)
         emp_meal_rows = [dict(r._mapping) for r in res.fetchall()] or []
         # print("employee meal")
@@ -4080,6 +4145,8 @@ async def daily_sales_report(
             )
         )
 
+        trans_tag_stmt = apply_store_filters(trans_tag_stmt, TransactionLogs.store_code)
+        trans_tag_stmt = apply_reason_filter(trans_tag_stmt, TransactionSalesEntry.unique_number)
         res = await db.execute(trans_tag_stmt)
         trans_tag_rows = [dict(r._mapping) for r in res.fetchall()] or []
 
@@ -4108,6 +4175,8 @@ async def daily_sales_report(
             )
         )
 
+        cash_drawer_query = apply_store_filters(cash_drawer_query, TransactionLogs.store_code)
+        cash_drawer_query = apply_reason_filter(cash_drawer_query, TransactionLogs.unique_number)
         cash_drawer_result = await db.execute(cash_drawer_query)
         cash_drawer_open_count = cash_drawer_result.scalar() or 0
 
@@ -4122,18 +4191,20 @@ async def daily_sales_report(
         # ---------- INCENTIVE DRIVER SUMMARY ----------
 
         # Subquery: total net amount for the date range and SALES status
-        total_net_subq = (
+        total_net_stmt = (
             select(func.sum(TransactionSalesEntry.net_amount))
             .where(
                 TransactionSalesEntry.billing_end_date.between(start_date_only, end_date_only),
                 func.upper(TransactionSalesEntry.status) == "SALES",
                 func.upper(TransactionSalesEntry.channel).in_(["DINE-IN", "TAKEAWAY", "DRIVE-THRU", "KIOSK-DI", "KIOSK-TA"]),
             )
-            .scalar_subquery()
         )
+        total_net_stmt = apply_store_filters(total_net_stmt, TransactionSalesEntry.store_code)
+        total_net_stmt = apply_reason_filter(total_net_stmt, TransactionSalesEntry.unique_number)
+        total_net_subq = total_net_stmt.scalar_subquery()
 
         # Step 1: Get deal-based items (one row per deal instance)
-        deal_items_subq = (
+        deal_items_stmt = (
             select(
                 TransactionSalesEntry.unique_number,
                 TransactionSalesEntry.deal_no,
@@ -4157,16 +4228,17 @@ async def daily_sales_report(
                 func.upper(TransactionSalesEntry.status) == "SALES",
                 func.upper(TransactionSalesEntry.channel).in_(["DINE-IN", "TAKEAWAY", "DRIVE-THRU", "KIOSK-DI", "KIOSK-TA"]),
             )
-            .group_by(
-                TransactionSalesEntry.unique_number,
-                TransactionSalesEntry.deal_no,
-                TransactionSalesEntry.deal_line_no,
-            )
-            .subquery("deal_items")
         )
+        deal_items_stmt = apply_store_filters(deal_items_stmt, TransactionSalesEntry.store_code)
+        deal_items_stmt = apply_reason_filter(deal_items_stmt, TransactionSalesEntry.unique_number)
+        deal_items_subq = deal_items_stmt.group_by(
+            TransactionSalesEntry.unique_number,
+            TransactionSalesEntry.deal_no,
+            TransactionSalesEntry.deal_line_no,
+        ).subquery("deal_items")
 
         # Step 2: Get non-deal items (items without deal_no or with empty deal_no)
-        non_deal_items_subq = (
+        non_deal_items_stmt = (
             select(
                 TransactionSalesEntry.item_quantity.label("quantity"),
                 IncentiveDriverMaster.item_category.label("item_category"),
@@ -4190,8 +4262,10 @@ async def daily_sales_report(
                 func.upper(TransactionSalesEntry.status) == "SALES",
                 func.upper(TransactionSalesEntry.channel).in_(["DINE-IN", "TAKEAWAY", "DRIVE-THRU", "KIOSK-DI", "KIOSK-TA"]),
             )
-            .subquery("non_deal_items")
         )
+        non_deal_items_stmt = apply_store_filters(non_deal_items_stmt, TransactionSalesEntry.store_code)
+        non_deal_items_stmt = apply_reason_filter(non_deal_items_stmt, TransactionSalesEntry.unique_number)
+        non_deal_items_subq = non_deal_items_stmt.subquery("non_deal_items")
 
         # Step 3: Union deal and non-deal items, then aggregate by category
         # First create the union subquery
@@ -4278,7 +4352,7 @@ async def daily_sales_report(
                 func.coalesce(func.sum(TransactionHeader.total_discount_amount), 0).label("Amount"),
             )
             .select_from(TransactionDiscountRecords)
-            .join(  
+            .join(
                 TransactionHeader,
                 TransactionHeader.transaction_number == TransactionDiscountRecords.unique_number,
             )
@@ -4286,8 +4360,10 @@ async def daily_sales_report(
                 TransactionHeader.billing_end_date.between(start_date_only, end_date_only),
                 func.upper(TransactionHeader.status) == "SALES",   # robust filter
             )
-            .group_by(TransactionDiscountRecords.discount_description)
         )
+        discount_stmt = apply_store_filters(discount_stmt, TransactionHeader.store_code)
+        discount_stmt = apply_reason_filter(discount_stmt, TransactionHeader.transaction_number)
+        discount_stmt = discount_stmt.group_by(TransactionDiscountRecords.discount_description)
 
         res = await db.execute(discount_stmt)
         discount_summary = [dict(r._mapping) for r in res.fetchall()] or []
@@ -4431,6 +4507,8 @@ async def daily_sales_report(
             )
         )
 
+        sos_stmt = apply_store_filters(sos_stmt, TransactionHeader.store_code)
+        sos_stmt = apply_reason_filter(sos_stmt, TransactionHeader.transaction_number)
         res = await db.execute(sos_stmt)
         sos_rows = [r._mapping for r in res.fetchall()] or []
 
